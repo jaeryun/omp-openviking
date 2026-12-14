@@ -14,7 +14,7 @@
 |---|------|-------------|
 | 1 | `index.ts`, `lib/seal-adapter.mjs` | OMP는 `before_agent_start`의 `systemPrompt`를 **블록 배열**로 넘긴다. 업스트림은 문자열 이어붙이기라 배열이 한 문자열로 합쳐져 Anthropic 프롬프트 캐시 경계가 깨진다. `appendSystemPrompt()`가 배열이면 `[...prompt, 추가분]`, 문자열이면 기존 방식으로 붙인다. |
 | 2 | `index.ts` `start()` | OMP는 모든 task/eval 서브에이전트에 확장을 다시 바인딩한다. `ctx.agent.kind === "sub"`이면 bypass해서 서브에이전트가 캡처·recall하지 않게 한다(공식 기준선과 동일). |
-| 3 | `index.ts` `context` | OMP에는 `sessionManager.buildContextEntries()`가 없어 recall ledger의 메시지 id가 풀리지 않았다. `resolveContextMessageIds()`가 `getBranch()`에서 timestamp+내용으로 매칭한다(동일 문구 중복도 timestamp로 구분). |
+| 3 | `index.ts` `context` | OMP에는 `sessionManager.buildContextEntries()`가 없어 recall ledger의 메시지 id가 풀리지 않았다. OMP는 `context` 훅을 새 사용자 메시지를 저장하기 **전에** 실행하므로 `getBranch()`로는 첫 요청에서 그 메시지를 찾을 수 없다. `resolveContextMessageIds()`가 `buildContextEntries()`가 없을 때 메시지 자신의 `timestamp`를 id(`ts:<timestamp>`)로 쓴다(저장 전후·재개 후에도 동일). ledger 키에는 내용 sha256이 더해지므로, 잘못 재생되려면 timestamp(ms)와 내용이 모두 같아야 한다. |
 | 4 | `index.ts` `tool_result` | OMP는 `openviking_*` 도구를 셸 명령으로 노출한다. `bash` 명령이 `openviking_`로 시작하면 "viking:// 대신 도구를 쓰라"는 안내를 붙이지 않는다. |
 | 5 | `host.mjs` | `session_shutdown` 예산을 3000ms → 1800ms. OMP는 2초만 준다. |
 
@@ -22,19 +22,26 @@
 
 ## 설치
 
-필요: git, node ≥ 22.19, npm. `omp`가 없으면 스킬 경로 등록만 건너뛴다.
+필요: git, node ≥ 22.19, npm, tar, 업스트림(GitHub) 접근을 위한 네트워크. `omp`가 없으면 스킬 경로 등록만 건너뛴다. 검증한 OMP 버전은 19.5.0이고, 설치기는 `omp config list --scope=global --json` 출력 형식에 의존한다(OMP가 바뀌면 이 부분부터 확인).
 
 ```bash
 ./install.sh --dry-run   # 할 일만 출력
 ./install.sh --test      # 업스트림 테스트까지 돌리고 설치 (권장)
 ./install.sh             # 설치만
+./install.sh --force     # 이미 같은 빌드가 설치돼 있어도 다시 설치
 ```
 
-동작: 업스트림을 `${XDG_CACHE_HOME:-~/.cache}/omp-openviking/OpenViking`에 sparse로 가져와 고정 커밋으로 맞추고 → `sync.mjs`로 `shared/`·`skills/` 생성 → 패치 적용 → 임시 디렉터리에서 `npm ci --omit=dev --ignore-scripts` → `${PI_CODING_AGENT_DIR:-~/.omp/agent}/extensions/openviking`로 교체한다. 기존 설치본은 `~/.openviking/backup-<시각>/openviking`으로 옮긴다. 설치본의 `INSTALLED_FROM`에 이 저장소 커밋, 업스트림 sha, 시각이 기록된다. 다시 실행해도 안전하다(멱등).
+동작: 업스트림을 `${XDG_CACHE_HOME:-~/.cache}/omp-openviking/OpenViking`에 sparse로 가져와 고정 커밋으로 맞추고 → `sync.mjs`로 `shared/`·`skills/` 생성 → 패치 적용 → 임시 디렉터리에서 `npm ci --omit=dev --ignore-scripts` → `${PI_CODING_AGENT_DIR:-~/.omp/agent}/extensions/openviking`로 교체한다. 기존 설치본은 `~/.openviking/backup-<시각>/openviking`으로 옮기고, 이 도구가 만든 백업은 최신 3개만 남긴다. 설치본의 `INSTALLED_FROM`에 이 저장소 커밋, 업스트림 sha, 시각이 기록된다. 다시 실행해도 안전하다(멱등): `INSTALLED_FROM`이 이 저장소의 현재 커밋 및 `upstream.env`의 sha와 같으면(작업 트리에 미커밋 변경이 없을 때) 빌드·백업 없이 스킬 경로만 확인하고 끝난다. `--force`로 강제 재설치한다.
 
 OMP는 `extensions/` 아래 한 단계 하위 디렉터리를 전부 로드하고 `resources_discover`를 호출하지 않는다. 그래서 번들 스킬 5개는 `omp config`의 `skills.customDirectories`에 설치기가 병합해 넣는다(기존 항목은 유지).
 
-환경변수: `PI_CODING_AGENT_DIR`(에이전트 디렉터리), `OMP_OPENVIKING_HOME`(백업·비활성 보관 위치, 기본 `~/.openviking`), `OMP_OPENVIKING_CACHE`, `OMP_OPENVIKING_SKIP_OMP_CONFIG=1`(`omp config`를 건드리지 않음).
+환경변수: `PI_CODING_AGENT_DIR`(에이전트 디렉터리), `OMP_OPENVIKING_HOME`(백업·비활성 보관 위치, 기본 `~/.openviking`), `OMP_OPENVIKING_CACHE`(업스트림 캐시), `OMP_OPENVIKING_SKIP_OMP_CONFIG=1`(`omp config`를 건드리지 않음). 캐시는 실행할 때마다 `git clean -fdx`와 강제 checkout으로 초기화되므로 `OMP_OPENVIKING_CACHE`를 작업 중인 클론에 지정하면 안 된다.
+
+## 알려진 동작과 한계
+
+- **서브에이전트**: task 서브에이전트와 `/tan` 클론에서는 OpenViking 도구·프로필·recall이 없다(공식 기준선처럼 의도된 동작, 패치 2번). 다만 업스트림의 `viking://` 가드는 서브에이전트에서도 동작해 없는 도구를 쓰라고 안내할 수 있다.
+- OMP의 `before_agent_start` 이벤트에는 `messageType`이 없다. 업스트림은 `messageType === "custom"`으로 커스텀 실행을 구분하므로 OMP에서는 이 구분이 일어나지 않는다.
+- 패치 4번의 예외는 bash 명령의 **시작**만 본다(`openviking_…`로 시작해야 한다). 파이프나 `&&` 뒤에 나오는 호출은 예외가 아니다.
 
 ## 제거
 

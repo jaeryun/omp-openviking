@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Install the OpenViking pi extension, patched for oh-my-pi, into omp.
 #
-#   ./install.sh [--dry-run] [--test]
+#   ./install.sh [--dry-run] [--test] [--force]
 #
 #   --dry-run  print what would happen; change nothing (no fetch, no writes)
 #   --test     run the upstream test suite (plus the omp compat test) before installing
+#   --force    reinstall even when the installed copy is already this repo commit + upstream sha
 #
 # Environment: PI_CODING_AGENT_DIR (default ~/.omp/agent), OMP_OPENVIKING_HOME
 # (backups, default ~/.openviking), OMP_OPENVIKING_CACHE, OMP_OPENVIKING_SKIP_OMP_CONFIG=1.
@@ -14,11 +15,13 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/scripts/common.sh"
 
 RUN_TESTS=0
+FORCE=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     --test) RUN_TESTS=1 ;;
-    -h|--help) sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --force) FORCE=1 ;;
+    -h|--help) sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $arg (try --help)" ;;
   esac
 done
@@ -31,16 +34,33 @@ check_deps
 info "upstream $OPENVIKING_REPO @ ${OPENVIKING_COMMIT:0:12}"
 info "target   $EXT_DIR"
 
+# What an installed copy records in INSTALLED_FROM, as install.sh writes it below.
+own_commit="$(git -C "$REPO_ROOT" rev-parse --verify -q HEAD 2>/dev/null || echo unknown)"
+if [ -n "$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null)" ]; then own_commit="$own_commit (uncommitted changes)"; fi
+
+# Already this exact build: nothing to rebuild, no backup to make.
+up_to_date=0
+if [ "$FORCE" = 0 ] && [ -f "$EXT_DIR/INSTALLED_FROM" ] && [ -f "$EXT_DIR/index.ts" ] \
+  && [ "$own_commit" != unknown ] && [[ "$own_commit" != *"(uncommitted changes)" ]] \
+  && grep -qxF "omp-openviking: $own_commit" "$EXT_DIR/INSTALLED_FROM" \
+  && grep -qxF "upstream-commit: $OPENVIKING_COMMIT" "$EXT_DIR/INSTALLED_FROM"; then
+  up_to_date=1
+fi
+
 if [ "$DRY_RUN" = 1 ]; then
-  plan "fetch ${OPENVIKING_COMMIT:0:12} into $CACHE_DIR (sparse) and check it out clean"
-  plan "generate shared/ and skills/ with sync.mjs"
-  plan "git apply --check, then git apply patches/omp-compat.patch"
-  if [ "$RUN_TESTS" = 1 ]; then plan "npm ci, then node --test tests/*.test.mjs in $CACHE_EXT"; fi
-  plan "build into a staging dir under $AGENT_DIR (npm ci --omit=dev --ignore-scripts), write INSTALLED_FROM"
-  if [ -e "$EXT_DIR" ] || [ -L "$EXT_DIR" ]; then plan "move the existing $EXT_DIR to $OV_HOME/backup-<timestamp>/openviking"; fi
-  plan "move the staging dir to $EXT_DIR"
+  if [ "$up_to_date" = 1 ]; then
+    plan "already installed from this repo commit and upstream sha: nothing to rebuild (--force reinstalls)"
+  else
+    plan "fetch ${OPENVIKING_COMMIT:0:12} into $CACHE_DIR (sparse) and check it out clean"
+    plan "generate shared/ and skills/ with sync.mjs"
+    plan "git apply --check, then git apply patches/omp-compat.patch"
+    if [ "$RUN_TESTS" = 1 ]; then plan "npm ci, then node --test tests/*.test.mjs in $CACHE_EXT"; fi
+    plan "build into a staging dir under $AGENT_DIR (npm ci --omit=dev --ignore-scripts), write INSTALLED_FROM"
+    if [ -e "$EXT_DIR" ] || [ -L "$EXT_DIR" ]; then plan "move the existing $EXT_DIR to $OV_HOME/backup-<timestamp>/openviking"; fi
+    plan "move the staging dir to $EXT_DIR, then keep only the newest $KEEP_BACKUPS backups made by this tool"
+  fi
   if have_omp; then
-    plan "omp config: add $EXT_DIR/skills to skills.customDirectories (currently $(omp_skill_dirs))"
+    plan "omp config: ensure $EXT_DIR/skills is in skills.customDirectories (currently $(omp_skill_dirs))"
   else
     plan "omp config skipped; register $EXT_DIR/skills in skills.customDirectories yourself"
   fi
@@ -48,6 +68,15 @@ if [ "$DRY_RUN" = 1 ]; then
     warn "$OVCLI_CONF is missing; after installing run: node $EXT_DIR/scripts/setup.mjs"
   fi
   info "dry run complete; nothing was changed"
+  exit 0
+fi
+
+if [ "$up_to_date" = 1 ]; then
+  info "already installed from this repo commit and upstream ${OPENVIKING_COMMIT:0:12}; nothing to rebuild (--force reinstalls)"
+  omp_skill_dirs_edit add "$EXT_DIR/skills"
+  if [ ! -f "$OVCLI_CONF" ]; then
+    warn "$OVCLI_CONF does not exist. Create it with:  node $EXT_DIR/scripts/setup.mjs"
+  fi
   exit 0
 fi
 
@@ -78,8 +107,6 @@ for required in index.ts shared skills node_modules; do
   [ -e "$STAGE/$required" ] || die "build is missing $required"
 done
 
-own_commit="$(git -C "$REPO_ROOT" rev-parse --verify -q HEAD 2>/dev/null || echo unknown)"
-if [ -n "$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null)" ]; then own_commit="$own_commit (uncommitted changes)"; fi
 version="$(node -p 'require(process.argv[1]).version' "$STAGE/package.json")"
 cat >"$STAGE/INSTALLED_FROM" <<INFO
 omp-openviking: $own_commit
@@ -94,11 +121,13 @@ if [ -e "$EXT_DIR" ] || [ -L "$EXT_DIR" ]; then
   backup="$OV_HOME/backup-$(timestamp)"
   info "backing up the existing copy to $backup/"
   mkdir -p "$backup"
+  touch "$backup/$BACKUP_MARKER"
   mv "$EXT_DIR" "$backup/openviking"
 fi
 mv "$STAGE" "$EXT_DIR"
 trap - EXIT
 info "installed $EXT_DIR"
+prune_backups
 
 omp_skill_dirs_edit add "$EXT_DIR/skills"
 

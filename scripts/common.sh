@@ -21,6 +21,9 @@ SPARSE_PATHS=(
   agent-plugins
 )
 MIN_NODE="22.19.0"
+KEEP_BACKUPS=3
+# Marks the backup-<timestamp> dirs this tool made, so pruning never touches others.
+BACKUP_MARKER=.omp-openviking-backup
 
 expand_home() {
   case "$1" in
@@ -90,10 +93,15 @@ checkout_upstream() {
   else
     git -C "$CACHE_DIR" remote add origin "$OPENVIKING_REPO"
   fi
+  # Files a previous run generated outside the sparse set would make git warn
+  # that the sparse patterns are not up to date.
+  if git -C "$CACHE_DIR" rev-parse -q --verify HEAD >/dev/null; then
+    git -C "$CACHE_DIR" clean -fdxq
+  fi
   git -C "$CACHE_DIR" sparse-checkout set --cone "${SPARSE_PATHS[@]}"
   info "fetching $ref from $OPENVIKING_REPO"
   git -C "$CACHE_DIR" fetch -q --depth 1 --filter=blob:none origin "$ref"
-  UPSTREAM_SHA="$(git -C "$CACHE_DIR" rev-parse FETCH_HEAD)"
+  UPSTREAM_SHA="$(git -C "$CACHE_DIR" rev-parse 'FETCH_HEAD^{commit}')"
   git -C "$CACHE_DIR" checkout -q --force --detach "$UPSTREAM_SHA"
   # Drop generated and patched files from an earlier run.
   git -C "$CACHE_DIR" clean -fdxq
@@ -155,5 +163,21 @@ omp_skill_dirs_edit() {
     run omp config reset skills.customDirectories
   else
     run omp config set skills.customDirectories "$next"
+  fi
+}
+
+# Keep only the newest $KEEP_BACKUPS backups made by install.sh. The names embed a
+# UTC timestamp, so the glob order is chronological.
+prune_backups() {
+  local dirs=() dir count i
+  for dir in "$OV_HOME"/backup-*/; do
+    [ -f "${dir}${BACKUP_MARKER}" ] && dirs+=("${dir%/}")
+  done
+  count=${#dirs[@]}
+  if [ "$count" -gt "$KEEP_BACKUPS" ]; then
+    for ((i = 0; i < count - KEEP_BACKUPS; i++)); do
+      info "removing old backup ${dirs[i]}"
+      rm -rf "${dirs[i]}"
+    done
   fi
 }
