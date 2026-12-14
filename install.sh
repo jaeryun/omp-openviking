@@ -4,7 +4,7 @@
 #   ./install.sh [--dry-run] [--test] [--force]
 #
 #   --dry-run  print what would happen; change nothing (no fetch, no writes)
-#   --test     run the upstream test suite (plus the omp compat test) before installing
+#   --test     run the upstream test suite (plus the omp compat test) before installing; always rebuilds
 #   --force    reinstall even when the installed copy is already this repo commit + upstream sha
 #
 # Environment: PI_CODING_AGENT_DIR (default ~/.omp/agent), OMP_OPENVIKING_HOME
@@ -40,7 +40,7 @@ if [ -n "$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null)" ]; then own_comm
 
 # Already this exact build: nothing to rebuild, no backup to make.
 up_to_date=0
-if [ "$FORCE" = 0 ] && [ -f "$EXT_DIR/INSTALLED_FROM" ] && [ -f "$EXT_DIR/index.ts" ] \
+if [ "$FORCE" = 0 ] && [ "$RUN_TESTS" = 0 ] && [ -f "$EXT_DIR/INSTALLED_FROM" ] && [ -f "$EXT_DIR/index.ts" ] \
   && [ "$own_commit" != unknown ] && [[ "$own_commit" != *"(uncommitted changes)" ]] \
   && grep -qxF "omp-openviking: $own_commit" "$EXT_DIR/INSTALLED_FROM" \
   && grep -qxF "upstream-commit: $OPENVIKING_COMMIT" "$EXT_DIR/INSTALLED_FROM"; then

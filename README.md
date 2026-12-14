@@ -26,12 +26,12 @@
 
 ```bash
 ./install.sh --dry-run   # 할 일만 출력
-./install.sh --test      # 업스트림 테스트까지 돌리고 설치 (권장)
+./install.sh --test      # 업스트림 테스트까지 돌리고 설치 (권장; 같은 빌드가 설치돼 있어도 항상 다시 빌드·테스트)
 ./install.sh             # 설치만
-./install.sh --force     # 이미 같은 빌드가 설치돼 있어도 다시 설치
+./install.sh --force     # 테스트 없이, 이미 같은 빌드가 설치돼 있어도 다시 설치
 ```
 
-동작: 업스트림을 `${XDG_CACHE_HOME:-~/.cache}/omp-openviking/OpenViking`에 sparse로 가져와 고정 커밋으로 맞추고 → `sync.mjs`로 `shared/`·`skills/` 생성 → 패치 적용 → 임시 디렉터리에서 `npm ci --omit=dev --ignore-scripts` → `${PI_CODING_AGENT_DIR:-~/.omp/agent}/extensions/openviking`로 교체한다. 기존 설치본은 `~/.openviking/backup-<시각>/openviking`으로 옮기고, 이 도구가 만든 백업은 최신 3개만 남긴다. 설치본의 `INSTALLED_FROM`에 이 저장소 커밋, 업스트림 sha, 시각이 기록된다. 다시 실행해도 안전하다(멱등): `INSTALLED_FROM`이 이 저장소의 현재 커밋 및 `upstream.env`의 sha와 같으면(작업 트리에 미커밋 변경이 없을 때) 빌드·백업 없이 스킬 경로만 확인하고 끝난다. `--force`로 강제 재설치한다.
+동작: 업스트림을 `${XDG_CACHE_HOME:-~/.cache}/omp-openviking/OpenViking`에 sparse로 가져와 고정 커밋으로 맞추고 → `sync.mjs`로 `shared/`·`skills/` 생성 → 패치 적용 → 임시 디렉터리에서 `npm ci --omit=dev --ignore-scripts` → `${PI_CODING_AGENT_DIR:-~/.omp/agent}/extensions/openviking`로 교체한다. 기존 설치본은 `~/.openviking/backup-<시각>/openviking`으로 옮기고, 이 도구가 만든 백업은 최신 3개만 남긴다. 설치본의 `INSTALLED_FROM`에 이 저장소 커밋, 업스트림 sha, 시각이 기록된다. 다시 실행해도 안전하다(멱등): `INSTALLED_FROM`이 이 저장소의 현재 커밋 및 `upstream.env`의 sha와 같으면(작업 트리에 미커밋 변경이 없을 때) 빌드·백업 없이 스킬 경로만 확인하고 끝난다. `--force` 또는 `--test`를 주면 항상 다시 빌드한다(백업도 새로 만든다).
 
 OMP는 `extensions/` 아래 한 단계 하위 디렉터리를 전부 로드하고 `resources_discover`를 호출하지 않는다. 그래서 번들 스킬 5개는 `omp config`의 `skills.customDirectories`에 설치기가 병합해 넣는다(기존 항목은 유지).
 

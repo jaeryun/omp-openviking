@@ -93,9 +93,10 @@ checkout_upstream() {
   else
     git -C "$CACHE_DIR" remote add origin "$OPENVIKING_REPO"
   fi
-  # Files a previous run generated outside the sparse set would make git warn
-  # that the sparse patterns are not up to date.
+  # Files a previous run generated or patched (sync.mjs also rewrites tracked
+  # files) would make git warn that the sparse patterns are not up to date.
   if git -C "$CACHE_DIR" rev-parse -q --verify HEAD >/dev/null; then
+    git -C "$CACHE_DIR" reset -q --hard
     git -C "$CACHE_DIR" clean -fdxq
   fi
   git -C "$CACHE_DIR" sparse-checkout set --cone "${SPARSE_PATHS[@]}"
