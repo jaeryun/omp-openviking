@@ -1,0 +1,537 @@
+diff --git a/examples/pi-coding-agent-extension/host.mjs b/examples/pi-coding-agent-extension/host.mjs
+index 453dce973f0f9cde410cd566e982d8659fddffde..4f4ba7f379860267936a5fabf2748240565b8c50 100644
+--- a/examples/pi-coding-agent-extension/host.mjs
++++ b/examples/pi-coding-agent-extension/host.mjs
+@@ -103,7 +103,7 @@ const pi = {
+     context: 25_000,
+     turn_end: 25_000,
+     session_before_compact: 25_000,
+-    session_shutdown: 3_000,
++    session_shutdown: 1_800,
+     viking_commit: 25_000,
+   },
+   facts: {
+diff --git a/examples/pi-coding-agent-extension/index.ts b/examples/pi-coding-agent-extension/index.ts
+index e3413d88a1593188064389c3afe6d99eeb3d177d..9493082c524a85b8396466ce9269762ad8af34a5 100644
+--- a/examples/pi-coding-agent-extension/index.ts
++++ b/examples/pi-coding-agent-extension/index.ts
+@@ -26,6 +26,7 @@ import { registerMcpTools } from "./tools.js";
+ import { createTakeoverManager } from "./takeover.js";
+ import { HANDLER_BUDGET_MS, estimatePayloadTokens, type SyncBranchResult } from "./lib/takeover-core.mjs";
+ import { createSealHandlers, createSealPost } from "./lib/seal-adapter.mjs";
++import { appendSystemPrompt, resolveContextMessageIds } from "./lib/omp-compat.mjs";
+ import { featureStatus, healthVersion } from "./shared/server-features.mjs";
+ 
+ /** This extension's directory, published for the experimental fork's probe. */
+@@ -219,7 +220,9 @@ export default async function (pi: ExtensionAPI) {
+     if (startPromise) return startPromise;
+ 
+     startPromise = (async () => {
+-      if (isBypassed(config, { cwd: process.cwd() })) {
++      // omp rebinds extensions into every subagent (`ctx.agent.kind === "sub"`);
++      // like the other non-Claude hosts, subagents are not captured.
++      if (isBypassed(config, { cwd: process.cwd() }) || ctx?.agent?.kind === "sub") {
+         bypassed = true;
+         started = true;
+         return;
+@@ -328,9 +331,7 @@ export default async function (pi: ExtensionAPI) {
+     const additions = parts.join("\n\n");
+     if (!additions) return;
+ 
+-    return {
+-      systemPrompt: event.systemPrompt + "\n\n" + additions,
+-    };
++    return { systemPrompt: appendSystemPrompt(event.systemPrompt, additions) };
+   });
+ 
+   // --- sealing: input, and the session text and note of each run ---
+@@ -356,22 +357,7 @@ export default async function (pi: ExtensionAPI) {
+     // The entry IDs are an optional optimization for replaying the recall
+     // ledger. Compatible hosts may omit buildContextEntries(), so fail closed
+     // to nullable IDs rather than guessing from another SessionManager API.
+-    const sessionManager = ctx.sessionManager;
+-    const entries = typeof sessionManager?.buildContextEntries === "function"
+-      ? sessionManager.buildContextEntries()
+-      : [];
+-    const userEntryIds = entries
+-      .filter((entry: any) => entry?.type === "message" && entry.message?.role === "user")
+-      .map((entry: any): string | undefined => typeof entry.id === "string" ? entry.id : undefined);
+-    const messageIds = new WeakMap<object, string>();
+-    let userIndex = 0;
+-    for (const message of event.messages as any[]) {
+-      if (message?.role !== "user") continue;
+-      const entryId = userEntryIds[userIndex++];
+-      if (entryId && typeof message === "object") {
+-        messageIds.set(message, entryId);
+-      }
+-    }
++    const messageIds = resolveContextMessageIds(event.messages as any[], ctx.sessionManager);
+ 
+     // Takeover's boundary is a branch entry id; it maps it onto these messages
+     // through pi's context projection of the branch.
+@@ -407,6 +393,9 @@ export default async function (pi: ExtensionAPI) {
+   // kept even when the result had to be withheld.
+   if (seal) pi.on("tool_result", async (event, _ctx) => seal.onToolResult(event));
+   pi.on("tool_result", async (event, _ctx) => {
++    // omp mounts the openviking_* tools as shell commands; those calls are the
++    // OpenViking tools, not file access to steer away from.
++    if (event.toolName === "bash" && /^\s*openviking_\w+/.test(String(event.input?.command ?? ""))) return;
+     const notice = noticeVikingUriToolResult(event);
+     if (!notice) return;
+     return notice;
+diff --git a/examples/pi-coding-agent-extension/lib/omp-compat.mjs b/examples/pi-coding-agent-extension/lib/omp-compat.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6729cc084818816c7c0913c963654a6eb00b7e0d
+--- /dev/null
++++ b/examples/pi-coding-agent-extension/lib/omp-compat.mjs
+@@ -0,0 +1,66 @@
++// Host differences between pi and omp that the pi extension must absorb.
++
++/**
++ * pi hands `before_agent_start` one string; omp hands an array of prompt
++ * blocks. Concatenating onto the array coerces it to one comma-joined string,
++ * which collapses omp's cache-boundary blocks.
++ */
++export function appendSystemPrompt(prompt, additions) {
++  return Array.isArray(prompt) ? [...prompt, additions] : `${prompt}\n\n${additions}`;
++}
++
++function readUserMessage(value) {
++  if (!value || typeof value !== "object" || value.role !== "user" || !("content" in value)) return null;
++  return value;
++}
++
++function messageKey(message) {
++  let content;
++  try {
++    content = typeof message.content === "string" ? message.content : JSON.stringify(message.content);
++  } catch {
++    content = String(message.content);
++  }
++  return `${typeof message.timestamp === "number" ? message.timestamp : ""}:${content}`;
++}
++
++/**
++ * Map context-hook user messages to persisted session entry ids for the recall
++ * ledger. pi's `buildContextEntries()` is the projected context, so the nth
++ * user message is the nth user entry. omp has only `getBranch()`, the raw
++ * branch, so ids are matched by timestamp and content instead.
++ */
++export function resolveContextMessageIds(messages, sessionManager) {
++  const resolved = new WeakMap();
++  if (typeof sessionManager?.buildContextEntries === "function") {
++    const ids = sessionManager
++      .buildContextEntries()
++      .filter((entry) => entry?.type === "message" && readUserMessage(entry.message))
++      .map((entry) => entry.id);
++    let index = 0;
++    for (const message of messages) {
++      if (!readUserMessage(message)) continue;
++      const id = ids[index++];
++      if (typeof id === "string") resolved.set(message, id);
++    }
++    return resolved;
++  }
++
++  const branch = typeof sessionManager?.getBranch === "function" ? sessionManager.getBranch() : [];
++  const idsByKey = new Map();
++  for (const entry of branch) {
++    const message = entry?.type === "message" ? readUserMessage(entry.message) : null;
++    if (!message || typeof entry.id !== "string") continue;
++    const key = messageKey(message);
++    const ids = idsByKey.get(key);
++    if (ids) ids.push(entry.id);
++    else idsByKey.set(key, [entry.id]);
++  }
++  for (const message of messages) {
++    const userMessage = readUserMessage(message);
++    if (!userMessage) continue;
++    const id = idsByKey.get(messageKey(userMessage))?.shift();
++    if (id) resolved.set(message, id);
++  }
++  return resolved;
++}
+diff --git a/examples/pi-coding-agent-extension/lib/seal-adapter.mjs b/examples/pi-coding-agent-extension/lib/seal-adapter.mjs
+index abb2e0f6528dab69116b89768574ae79e9305d8f..cb1e5be3c64716c76da5d521c27b2e59f5ee4c24 100644
+--- a/examples/pi-coding-agent-extension/lib/seal-adapter.mjs
++++ b/examples/pi-coding-agent-extension/lib/seal-adapter.mjs
+@@ -24,6 +24,7 @@
+  *
+  * Nothing here logs a text, a value or a server answer.
+  */
++import { appendSystemPrompt } from "./omp-compat.mjs";
+ import {
+   createSealPolicy,
+   sealTexts,
+@@ -139,7 +140,7 @@ export function createSealHandlers({
+   }
+ 
+   async function onBeforeAgentStart(event) {
+-    const result = { systemPrompt: `${event.systemPrompt}\n\n${SEAL_SESSION_TEXT}` };
++    const result = { systemPrompt: appendSystemPrompt(event.systemPrompt, SEAL_SESSION_TEXT) };
+     // A custom run does not own the note owed to a sealed user input.
+     if (event.messageType === "custom") return result;
+     const owed = pending;
+diff --git a/examples/pi-coding-agent-extension/tests/omp-compat.test.mjs b/examples/pi-coding-agent-extension/tests/omp-compat.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..692178f970603ed4742ee83a88868feb6dd20135
+--- /dev/null
++++ b/examples/pi-coding-agent-extension/tests/omp-compat.test.mjs
+@@ -0,0 +1,357 @@
++/**
++ * Host differences between pi and oh-my-pi (omp) that the extension absorbs:
++ * the array system prompt, the missing `buildContextEntries()`, subagents, and
++ * omp's `openviking_*` shell commands.
++ */
++
++// First: the modules below read the home as they load.
++import "../../memory-plugin-shared/testing/temp-home.mjs";
++import test from "node:test";
++import assert from "node:assert/strict";
++import { registerHooks } from "node:module";
++import { createServer } from "node:http";
++import { mkdtemp, rm, writeFile } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { dirname, join } from "node:path";
++import { fileURLToPath, pathToFileURL } from "node:url";
++import { appendSystemPrompt, resolveContextMessageIds } from "../lib/omp-compat.mjs";
++import { createSealHandlers } from "../lib/seal-adapter.mjs";
++
++const EXTENSION_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
++const EXTENSION_URL = pathToFileURL(EXTENSION_DIR + "/").href;
++
++// index.ts imports its siblings with `.js` specifiers; resolve them to `.ts`
++// after the real resolution fails, for this extension's own files only.
++registerHooks({
++  resolve(specifier, context, nextResolve) {
++    const inExtension = typeof context?.parentURL === "string"
++      && context.parentURL.startsWith(EXTENSION_URL);
++    if (!inExtension || !specifier.startsWith(".") || !specifier.endsWith(".js")) {
++      return nextResolve(specifier, context);
++    }
++    try {
++      return nextResolve(specifier, context);
++    } catch {
++      return nextResolve(specifier.slice(0, -3) + ".ts", context);
++    }
++  },
++});
++
++// --- system prompt ---
++
++test("appendSystemPrompt keeps omp's blocks and adds one block at the end", () => {
++  const blocks = ["static block", "dynamic block"];
++  const result = appendSystemPrompt(blocks, "ADDED");
++  assert.deepEqual(result, ["static block", "dynamic block", "ADDED"]);
++  assert.notEqual(result, blocks, "the host's array is not mutated");
++  assert.deepEqual(blocks, ["static block", "dynamic block"]);
++});
++
++test("appendSystemPrompt joins onto pi's string prompt with a blank line", () => {
++  assert.equal(appendSystemPrompt("BASE", "ADDED"), "BASE\n\nADDED");
++});
++
++test("the seal note follows an array prompt as its own block, a string prompt as text", async () => {
++  const handlers = createSealHandlers({
++    post: async () => ({ status: 200, json: { status: "ok", result: { revision: "r1", texts: [] } } }),
++    ownToolNames: () => [],
++    tell: () => {},
++  });
++  const fromArray = await handlers.onBeforeAgentStart({ systemPrompt: ["a", "b"], messageType: "user" });
++  assert.ok(Array.isArray(fromArray.systemPrompt));
++  assert.deepEqual(fromArray.systemPrompt.slice(0, 2), ["a", "b"]);
++  assert.equal(fromArray.systemPrompt.length, 3);
++
++  const fromString = await handlers.onBeforeAgentStart({ systemPrompt: "a", messageType: "user" });
++  assert.equal(typeof fromString.systemPrompt, "string");
++  assert.ok(fromString.systemPrompt.startsWith("a\n\n"));
++  assert.equal(fromString.systemPrompt.slice(3), fromArray.systemPrompt[2]);
++});
++
++// --- recall ledger ids ---
++
++const userEntry = (id, content, timestamp) => ({
++  type: "message",
++  id,
++  message: { role: "user", content, ...(timestamp === undefined ? {} : { timestamp }) },
++});
++const assistantEntry = (id) => ({
++  type: "message",
++  id,
++  message: { role: "assistant", content: [{ type: "text", text: "ok" }] },
++});
++
++test("buildContextEntries, when the host has it, maps the nth user message to the nth user entry", () => {
++  const messages = [
++    { role: "user", content: "same" },
++    { role: "assistant", content: [] },
++    { role: "user", content: "same" },
++  ];
++  let branchCalled = false;
++  const sessionManager = {
++    buildContextEntries: () => [
++      userEntry("u1", "same"),
++      assistantEntry("a1"),
++      { type: "compaction", id: "c1" },
++      userEntry("u2", "same"),
++    ],
++    getBranch: () => { branchCalled = true; return []; },
++  };
++  const ids = resolveContextMessageIds(messages, sessionManager);
++  assert.equal(ids.get(messages[0]), "u1");
++  assert.equal(ids.get(messages[1]), undefined);
++  assert.equal(ids.get(messages[2]), "u2");
++  assert.equal(branchCalled, false);
++});
++
++test("getBranch fallback maps identical texts by timestamp, so the right entry gets each id", () => {
++  const sessionManager = {
++    getBranch: () => [
++      userEntry("u1", "continue", 100),
++      assistantEntry("a1"),
++      userEntry("u2", "continue", 200),
++      assistantEntry("a2"),
++      userEntry("u3", "continue", 300),
++    ],
++  };
++  // A compaction removed the first turn from the context: u1 is gone, and the
++  // survivors must not slide onto its id.
++  const messages = [
++    { role: "user", content: "continue", timestamp: 200 },
++    { role: "assistant", content: [] },
++    { role: "user", content: "continue", timestamp: 300 },
++  ];
++  const ids = resolveContextMessageIds(messages, sessionManager);
++  assert.equal(ids.get(messages[0]), "u2");
++  assert.equal(ids.get(messages[2]), "u3");
++});
++
++test("getBranch fallback hands out identical timestamp and text in branch order, once each", () => {
++  const sessionManager = {
++    getBranch: () => [userEntry("u1", "same", 5), userEntry("u2", "same", 5)],
++  };
++  const messages = [
++    { role: "user", content: "same", timestamp: 5 },
++    { role: "user", content: "same", timestamp: 5 },
++    { role: "user", content: "same", timestamp: 5 },
++  ];
++  const ids = resolveContextMessageIds(messages, sessionManager);
++  assert.equal(ids.get(messages[0]), "u1");
++  assert.equal(ids.get(messages[1]), "u2");
++  assert.equal(ids.get(messages[2]), undefined, "no entry left for a third message");
++});
++
++test("getBranch fallback matches structured content and leaves unknown messages unmapped", () => {
++  const content = [{ type: "text", text: "look" }, { type: "image", data: "x" }];
++  const sessionManager = {
++    getBranch: () => [userEntry("u1", content, 1), { type: "custom", id: "x" }, userEntry("u2", "kept", 2)],
++  };
++  const known = { role: "user", content: [...content], timestamp: 1 };
++  const injected = { role: "user", content: "recall block", timestamp: 3 };
++  const wrongTime = { role: "user", content: "kept", timestamp: 9 };
++  const ids = resolveContextMessageIds([known, injected, wrongTime], sessionManager);
++  assert.equal(ids.get(known), "u1");
++  assert.equal(ids.get(injected), undefined);
++  assert.equal(ids.get(wrongTime), undefined);
++});
++
++test("a session manager with neither method yields no ids and no error", () => {
++  const message = { role: "user", content: "hi" };
++  assert.equal(resolveContextMessageIds([message], {}).get(message), undefined);
++  assert.equal(resolveContextMessageIds([message], undefined).get(message), undefined);
++});
++
++// --- the extension on an omp-shaped host ---
++
++const MANAGED_ENV = [
++  "OPENVIKING_CREDENTIAL_SOURCE",
++  "OPENVIKING_CLI_CONFIG_FILE",
++  "OPENVIKING_CONFIG_FILE",
++  "OPENVIKING_URL",
++  "OPENVIKING_BASE_URL",
++  "OPENVIKING_MCP_URL",
++  "OPENVIKING_API_KEY",
++  "OPENVIKING_BEARER_TOKEN",
++  "OPENVIKING_ACCOUNT",
++  "OPENVIKING_USER",
++  "OPENVIKING_AUTH_MODE",
++  "OPENVIKING_PEER_ID",
++  "OPENVIKING_DEBUG",
++  "OPENVIKING_DEBUG_LOG",
++  "OV_DEBUG_LOG",
++  "OPENVIKING_PENDING_DIR",
++  "OPENVIKING_HOOK_STATE_DIR",
++];
++
++const PROFILE = "OMP-COMPAT-PROFILE";
++
++/** A server with a profile to inject; MCP is refused, which leaves REST working. */
++async function startServer() {
++  const requests = [];
++  const server = createServer((req, res) => {
++    req.resume();
++    req.on("end", () => {
++      const path = (req.url || "").split("?")[0];
++      requests.push(`${req.method} ${path}`);
++      if (path === "/mcp") {
++        res.writeHead(403, { "content-type": "application/json" });
++        res.end(JSON.stringify({ detail: "no mcp in this test" }));
++        return;
++      }
++      const result = path === "/api/v1/content/read" ? PROFILE : {};
++      res.writeHead(200, { "content-type": "application/json" });
++      res.end(JSON.stringify({ status: "ok", result }));
++    });
++  });
++  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
++  return {
++    url: `http://127.0.0.1:${server.address().port}`,
++    requests,
++    close: () => new Promise((resolve) => server.close(resolve)),
++  };
++}
++
++/** The slice of the host API `index.ts` reaches for; a handler list per event, as hosts run them all. */
++function fakePi() {
++  const handlers = new Map();
++  return {
++    pi: {
++      on(event, handler) {
++        handlers.set(event, [...(handlers.get(event) ?? []), handler]);
++      },
++      registerTool() {},
++      registerCommand() {},
++      appendEntry() {},
++      getAllTools() { return []; },
++      sendMessage() {},
++    },
++    handlers,
++  };
++}
++
++function fakeCtx(agent) {
++  return {
++    ...(agent ? { agent } : {}),
++    sessionManager: {
++      getSessionId: () => "omp-session-compat",
++      getBranch: () => [],
++      getLeafId: () => "entry-1",
++    },
++    ui: { notify() {}, setStatus() {} },
++    getContextUsage: () => ({ tokens: 0, contextWindow: 262144, percent: 0 }),
++  };
++}
++
++async function withExtension(t, fn) {
++  const server = await startServer();
++  const dir = await mkdtemp(join(tmpdir(), "ov-omp-compat-"));
++  const saved = Object.fromEntries(MANAGED_ENV.map((name) => [name, process.env[name]]));
++  for (const name of MANAGED_ENV) delete process.env[name];
++  process.env.OPENVIKING_CREDENTIAL_SOURCE = "env";
++  process.env.OPENVIKING_URL = server.url;
++  process.env.OPENVIKING_API_KEY = "omp-compat-key";
++  process.env.OPENVIKING_CLI_CONFIG_FILE = join(dir, "ovcli.conf");
++  process.env.OPENVIKING_CONFIG_FILE = join(dir, "ov.conf");
++  process.env.OPENVIKING_PENDING_DIR = join(dir, "pending");
++  process.env.OPENVIKING_HOOK_STATE_DIR = join(dir, "state");
++  await writeFile(join(dir, "ovcli.conf"), JSON.stringify({ plugin: { pi: {} } }), "utf8");
++
++  t.after(async () => {
++    for (const [name, value] of Object.entries(saved)) {
++      if (value === undefined) delete process.env[name];
++      else process.env[name] = value;
++    }
++    await server.close();
++    await rm(dir, { recursive: true, force: true });
++  });
++
++  const mod = await import(pathToFileURL(join(EXTENSION_DIR, "index.ts")).href);
++  const { pi, handlers } = fakePi();
++  await mod.default(pi);
++  const emit = async (event, payload, ctx) => {
++    const results = [];
++    for (const handler of handlers.get(event) ?? []) results.push(await handler(payload, ctx));
++    return results.filter((result) => result !== undefined);
++  };
++  return fn({ server, emit });
++}
++
++test("the profile joins omp's prompt blocks without collapsing them", async (t) => {
++  await withExtension(t, async ({ emit }) => {
++    const ctx = fakeCtx({ kind: "main" });
++    const blocks = ["static block", "dynamic block"];
++    const [result] = await emit(
++      "before_agent_start",
++      { type: "before_agent_start", messageType: "user", prompt: "hello", systemPrompt: blocks },
++      ctx,
++    );
++    assert.ok(Array.isArray(result.systemPrompt), "an array prompt stays an array");
++    assert.deepEqual(result.systemPrompt.slice(0, 2), blocks);
++    assert.equal(result.systemPrompt.length, 3);
++    assert.match(result.systemPrompt[2], new RegExp(PROFILE));
++    await emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
++  });
++});
++
++test("the profile still joins pi's string prompt", async (t) => {
++  await withExtension(t, async ({ emit }) => {
++    const ctx = fakeCtx();
++    const [result] = await emit(
++      "before_agent_start",
++      { type: "before_agent_start", messageType: "user", prompt: "hello", systemPrompt: "BASE" },
++      ctx,
++    );
++    assert.equal(typeof result.systemPrompt, "string");
++    assert.ok(result.systemPrompt.startsWith("BASE\n\n"));
++    assert.match(result.systemPrompt, new RegExp(PROFILE));
++    await emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
++  });
++});
++
++test("a subagent session is bypassed: no server traffic, no prompt additions", async (t) => {
++  await withExtension(t, async ({ server, emit }) => {
++    const ctx = fakeCtx({ kind: "sub" });
++    const results = await emit(
++      "before_agent_start",
++      { type: "before_agent_start", messageType: "user", prompt: "hello", systemPrompt: ["a"] },
++      ctx,
++    );
++    assert.deepEqual(results, []);
++    await emit("turn_end", { type: "turn_end" }, ctx);
++    await emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
++    assert.deepEqual(server.requests, []);
++    assert.equal(globalThis.__OPENVIKING_PI_EXTENSION__, undefined);
++  });
++});
++
++test("omp's openviking_* shell commands get no viking:// notice; other shell commands do", async (t) => {
++  await withExtension(t, async ({ emit }) => {
++    const ctx = fakeCtx({ kind: "main" });
++    const run = async (command) => {
++      const results = await emit(
++        "tool_result",
++        {
++          type: "tool_result",
++          toolName: "bash",
++          toolCallId: "call-1",
++          input: { command },
++          content: [{ type: "text", text: "out" }],
++          isError: false,
++        },
++        ctx,
++      );
++      return results[0];
++    };
++
++    assert.equal(await run("openviking_read viking://user/memories/profile.md"), undefined);
++    assert.equal(await run('  openviking_search --query "x" --target viking://resources'), undefined);
++
++    const cat = await run("cat viking://user/memories/profile.md");
++    assert.ok(cat, "an ordinary shell command with a viking:// URI still gets the notice");
++    assert.equal(cat.content[0].text, "out");
++    assert.match(cat.content[1].text, /viking:\/\//);
++
++    const echoed = await run("echo openviking_read viking://user/memories/profile.md");
++    assert.ok(echoed, "only a command that starts with an OpenViking tool is exempt");
++  });
++});
