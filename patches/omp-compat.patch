@@ -12,7 +12,7 @@ index 453dce973f0f9cde410cd566e982d8659fddffde..4f4ba7f379860267936a5fabf2748240
    },
    facts: {
 diff --git a/examples/pi-coding-agent-extension/index.ts b/examples/pi-coding-agent-extension/index.ts
-index e3413d88a1593188064389c3afe6d99eeb3d177d..9493082c524a85b8396466ce9269762ad8af34a5 100644
+index e3413d88a1593188064389c3afe6d99eeb3d177d..f3a45a09cb46c41e50955096be6af2105bf75eee 100644
 --- a/examples/pi-coding-agent-extension/index.ts
 +++ b/examples/pi-coding-agent-extension/index.ts
 @@ -26,6 +26,7 @@ import { registerMcpTools } from "./tools.js";
@@ -45,10 +45,13 @@ index e3413d88a1593188064389c3afe6d99eeb3d177d..9493082c524a85b8396466ce9269762a
    });
  
    // --- sealing: input, and the session text and note of each run ---
-@@ -356,22 +357,7 @@ export default async function (pi: ExtensionAPI) {
-     // The entry IDs are an optional optimization for replaying the recall
-     // ledger. Compatible hosts may omit buildContextEntries(), so fail closed
-     // to nullable IDs rather than guessing from another SessionManager API.
+@@ -353,25 +354,10 @@ export default async function (pi: ExtensionAPI) {
+       recall.setBlock(output.context || null);
+     }
+ 
+-    // The entry IDs are an optional optimization for replaying the recall
+-    // ledger. Compatible hosts may omit buildContextEntries(), so fail closed
+-    // to nullable IDs rather than guessing from another SessionManager API.
 -    const sessionManager = ctx.sessionManager;
 -    const entries = typeof sessionManager?.buildContextEntries === "function"
 -      ? sessionManager.buildContextEntries()
@@ -65,6 +68,9 @@ index e3413d88a1593188064389c3afe6d99eeb3d177d..9493082c524a85b8396466ce9269762a
 -        messageIds.set(message, entryId);
 -      }
 -    }
++    // The ids key the recall ledger. pi names them from buildContextEntries();
++    // omp has no such method, so its messages are keyed by their own timestamp.
++    // A message without an id fails closed: nothing is replayed or recorded.
 +    const messageIds = resolveContextMessageIds(event.messages as any[], ctx.sessionManager);
  
      // Takeover's boundary is a branch entry id; it maps it onto these messages
@@ -81,10 +87,10 @@ index e3413d88a1593188064389c3afe6d99eeb3d177d..9493082c524a85b8396466ce9269762a
      return notice;
 diff --git a/examples/pi-coding-agent-extension/lib/omp-compat.mjs b/examples/pi-coding-agent-extension/lib/omp-compat.mjs
 new file mode 100644
-index 0000000000000000000000000000000000000000..6729cc084818816c7c0913c963654a6eb00b7e0d
+index 0000000000000000000000000000000000000000..318277c65306cad50e992de7015920e4ee7c7145
 --- /dev/null
 +++ b/examples/pi-coding-agent-extension/lib/omp-compat.mjs
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,51 @@
 +// Host differences between pi and omp that the pi extension must absorb.
 +
 +/**
@@ -101,21 +107,16 @@ index 0000000000000000000000000000000000000000..6729cc084818816c7c0913c963654a6e
 +  return value;
 +}
 +
-+function messageKey(message) {
-+  let content;
-+  try {
-+    content = typeof message.content === "string" ? message.content : JSON.stringify(message.content);
-+  } catch {
-+    content = String(message.content);
-+  }
-+  return `${typeof message.timestamp === "number" ? message.timestamp : ""}:${content}`;
-+}
-+
 +/**
-+ * Map context-hook user messages to persisted session entry ids for the recall
-+ * ledger. pi's `buildContextEntries()` is the projected context, so the nth
-+ * user message is the nth user entry. omp has only `getBranch()`, the raw
-+ * branch, so ids are matched by timestamp and content instead.
++ * Map context-hook user messages to the ids the recall ledger keys them by.
++ *
++ * pi's `buildContextEntries()` is the projected context, so the nth user
++ * message is the nth user entry, and the id is the persisted entry id. omp has
++ * no such method, and it runs the `context` hook before the new user message
++ * is persisted, so the branch cannot name the newest message on its first
++ * request. omp stamps every user message with a `timestamp` that is the same
++ * before and after it is saved and after a resume, so that is the id there;
++ * the ledger key adds a digest of the content.
 + */
 +export function resolveContextMessageIds(messages, sessionManager) {
 +  const resolved = new WeakMap();
@@ -133,21 +134,11 @@ index 0000000000000000000000000000000000000000..6729cc084818816c7c0913c963654a6e
 +    return resolved;
 +  }
 +
-+  const branch = typeof sessionManager?.getBranch === "function" ? sessionManager.getBranch() : [];
-+  const idsByKey = new Map();
-+  for (const entry of branch) {
-+    const message = entry?.type === "message" ? readUserMessage(entry.message) : null;
-+    if (!message || typeof entry.id !== "string") continue;
-+    const key = messageKey(message);
-+    const ids = idsByKey.get(key);
-+    if (ids) ids.push(entry.id);
-+    else idsByKey.set(key, [entry.id]);
-+  }
 +  for (const message of messages) {
 +    const userMessage = readUserMessage(message);
-+    if (!userMessage) continue;
-+    const id = idsByKey.get(messageKey(userMessage))?.shift();
-+    if (id) resolved.set(message, id);
++    if (userMessage && Number.isFinite(userMessage.timestamp)) {
++      resolved.set(message, `ts:${userMessage.timestamp}`);
++    }
 +  }
 +  return resolved;
 +}
@@ -174,10 +165,10 @@ index abb2e0f6528dab69116b89768574ae79e9305d8f..cb1e5be3c64716c76da5d521c27b2e59
      const owed = pending;
 diff --git a/examples/pi-coding-agent-extension/tests/omp-compat.test.mjs b/examples/pi-coding-agent-extension/tests/omp-compat.test.mjs
 new file mode 100644
-index 0000000000000000000000000000000000000000..692178f970603ed4742ee83a88868feb6dd20135
+index 0000000000000000000000000000000000000000..ac0964418a6d3dc0ca5beabdd4b5de8e86977c91
 --- /dev/null
 +++ b/examples/pi-coding-agent-extension/tests/omp-compat.test.mjs
-@@ -0,0 +1,357 @@
+@@ -0,0 +1,400 @@
 +/**
 + * Host differences between pi and oh-my-pi (omp) that the extension absorbs:
 + * the array system prompt, the missing `buildContextEntries()`, subagents, and
@@ -284,55 +275,31 @@ index 0000000000000000000000000000000000000000..692178f970603ed4742ee83a88868feb
 +  assert.equal(branchCalled, false);
 +});
 +
-+test("getBranch fallback maps identical texts by timestamp, so the right entry gets each id", () => {
-+  const sessionManager = {
-+    getBranch: () => [
-+      userEntry("u1", "continue", 100),
-+      assistantEntry("a1"),
-+      userEntry("u2", "continue", 200),
-+      assistantEntry("a2"),
-+      userEntry("u3", "continue", 300),
-+    ],
-+  };
-+  // A compaction removed the first turn from the context: u1 is gone, and the
-+  // survivors must not slide onto its id.
++test("without buildContextEntries each user message is keyed by its own timestamp", () => {
 +  const messages = [
-+    { role: "user", content: "continue", timestamp: 200 },
++    { role: "user", content: "continue", timestamp: 100 },
 +    { role: "assistant", content: [] },
-+    { role: "user", content: "continue", timestamp: 300 },
++    { role: "user", content: "continue", timestamp: 200 },
 +  ];
++  // The branch does not hold the newest message yet when omp runs the context
++  // hook, and the ids must not depend on it.
++  let branchCalled = false;
++  const sessionManager = { getBranch: () => { branchCalled = true; return []; } };
 +  const ids = resolveContextMessageIds(messages, sessionManager);
-+  assert.equal(ids.get(messages[0]), "u2");
-+  assert.equal(ids.get(messages[2]), "u3");
++  assert.equal(ids.get(messages[0]), "ts:100");
++  assert.equal(ids.get(messages[1]), undefined);
++  assert.equal(ids.get(messages[2]), "ts:200");
++  assert.equal(branchCalled, false);
 +});
 +
-+test("getBranch fallback hands out identical timestamp and text in branch order, once each", () => {
-+  const sessionManager = {
-+    getBranch: () => [userEntry("u1", "same", 5), userEntry("u2", "same", 5)],
-+  };
++test("a user message without a numeric timestamp gets no id", () => {
 +  const messages = [
-+    { role: "user", content: "same", timestamp: 5 },
-+    { role: "user", content: "same", timestamp: 5 },
-+    { role: "user", content: "same", timestamp: 5 },
++    { role: "user", content: "a" },
++    { role: "user", content: "b", timestamp: "100" },
++    { role: "user", content: "c", timestamp: Number.NaN },
 +  ];
-+  const ids = resolveContextMessageIds(messages, sessionManager);
-+  assert.equal(ids.get(messages[0]), "u1");
-+  assert.equal(ids.get(messages[1]), "u2");
-+  assert.equal(ids.get(messages[2]), undefined, "no entry left for a third message");
-+});
-+
-+test("getBranch fallback matches structured content and leaves unknown messages unmapped", () => {
-+  const content = [{ type: "text", text: "look" }, { type: "image", data: "x" }];
-+  const sessionManager = {
-+    getBranch: () => [userEntry("u1", content, 1), { type: "custom", id: "x" }, userEntry("u2", "kept", 2)],
-+  };
-+  const known = { role: "user", content: [...content], timestamp: 1 };
-+  const injected = { role: "user", content: "recall block", timestamp: 3 };
-+  const wrongTime = { role: "user", content: "kept", timestamp: 9 };
-+  const ids = resolveContextMessageIds([known, injected, wrongTime], sessionManager);
-+  assert.equal(ids.get(known), "u1");
-+  assert.equal(ids.get(injected), undefined);
-+  assert.equal(ids.get(wrongTime), undefined);
++  const ids = resolveContextMessageIds(messages, {});
++  for (const message of messages) assert.equal(ids.get(message), undefined);
 +});
 +
 +test("a session manager with neither method yields no ids and no error", () => {
@@ -368,6 +335,7 @@ index 0000000000000000000000000000000000000000..692178f970603ed4742ee83a88868feb
 +/** A server with a profile to inject; MCP is refused, which leaves REST working. */
 +async function startServer() {
 +  const requests = [];
++  const state = { block: null };
 +  const server = createServer((req, res) => {
 +    req.resume();
 +    req.on("end", () => {
@@ -378,7 +346,9 @@ index 0000000000000000000000000000000000000000..692178f970603ed4742ee83a88868feb
 +        res.end(JSON.stringify({ detail: "no mcp in this test" }));
 +        return;
 +      }
-+      const result = path === "/api/v1/content/read" ? PROFILE : {};
++      let result = {};
++      if (path === "/api/v1/content/read") result = PROFILE;
++      else if (path === "/api/v1/search/search" && state.block) result = { rendered: state.block };
 +      res.writeHead(200, { "content-type": "application/json" });
 +      res.end(JSON.stringify({ status: "ok", result }));
 +    });
@@ -387,6 +357,8 @@ index 0000000000000000000000000000000000000000..692178f970603ed4742ee83a88868feb
 +  return {
 +    url: `http://127.0.0.1:${server.address().port}`,
 +    requests,
++    /** The recall block the server renders for the next search. */
++    setBlock: (block) => { state.block = block; },
 +    close: () => new Promise((resolve) => server.close(resolve)),
 +  };
 +}
@@ -409,12 +381,12 @@ index 0000000000000000000000000000000000000000..692178f970603ed4742ee83a88868feb
 +  };
 +}
 +
-+function fakeCtx(agent) {
++function fakeCtx(agent, { sessionId = "omp-session-compat", branch = [] } = {}) {
 +  return {
 +    ...(agent ? { agent } : {}),
 +    sessionManager: {
-+      getSessionId: () => "omp-session-compat",
-+      getBranch: () => [],
++      getSessionId: () => sessionId,
++      getBranch: () => branch,
 +      getLeafId: () => "entry-1",
 +    },
 +    ui: { notify() {}, setStatus() {} },
@@ -533,5 +505,67 @@ index 0000000000000000000000000000000000000000..692178f970603ed4742ee83a88868feb
 +
 +    const echoed = await run("echo openviking_read viking://user/memories/profile.md");
 +    assert.ok(echoed, "only a command that starts with an OpenViking tool is exempt");
++  });
++});
++
++test("recall replays onto history on omp, whose branch lacks the newest message when context runs", async (t) => {
++  await withExtension(t, async ({ server, emit }) => {
++    const ctx = (branch) => fakeCtx({ kind: "main" }, { sessionId: "omp-session-ledger", branch });
++    const BLOCK = (n) => `<openviking-context>recall ${n}</openviking-context>`;
++    const text = (message) => (typeof message.content === "string" ? message.content : message.content[0].text);
++    // omp's messages are persisted objects; the hook gets copies of them.
++    const user = (content, timestamp) => ({ role: "user", content, timestamp });
++    const assistant = { role: "assistant", content: [{ type: "text", text: "ok" }] };
++
++    /** One omp turn: before_agent_start, then the context hook before the new message is saved. */
++    const turn = async (prompt, messages, branch, block) => {
++      server.setBlock(block);
++      await emit(
++        "before_agent_start",
++        { type: "before_agent_start", prompt, systemPrompt: ["a"] },
++        ctx(branch),
++      );
++      const [result] = await emit("context", { messages }, ctx(branch));
++      return result.messages;
++    };
++
++    /** The message carries exactly recall block `n` in front of its own text. */
++    const carries = (message, n, original) => {
++      const body = text(message);
++      assert.ok(body.endsWith("\n" + original), body);
++      assert.ok(body.includes(`recall ${n}`), body);
++      assert.equal(body.match(/recall \d/g).length, 1, body);
++    };
++
++    // Turn 1: the branch is still empty, as omp has not saved the message yet.
++    const first = await turn("same words", [user("same words", 1000)], [], BLOCK(1));
++    carries(first[0], 1, "same words");
++    const block1Message = text(first[0]);
++
++    // Turn 2: history comes back from the host without the block. The first
++    // message must get its own block back, byte for byte, and the new one the
++    // new block.
++    const second = await turn(
++      "second",
++      [user("same words", 1000), assistant, user("second", 2000)],
++      [userEntry("e1", "same words", 1000), assistantEntry("e2")],
++      BLOCK(2),
++    );
++    assert.equal(text(second[0]), block1Message);
++    carries(second[2], 2, "second");
++
++    // Turn 3 repeats the first prompt verbatim. Only its own timestamp tells
++    // the two apart: the old one keeps block 1, the new one takes block 3.
++    const third = await turn(
++      "same words",
++      [user("same words", 1000), assistant, user("second", 2000), assistant, user("same words", 3000)],
++      [],
++      BLOCK(3),
++    );
++    assert.equal(text(third[0]), block1Message);
++    carries(third[2], 2, "second");
++    carries(third[4], 3, "same words");
++
++    await emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx([]));
 +  });
 +});
